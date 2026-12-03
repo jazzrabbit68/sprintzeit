@@ -7,10 +7,10 @@ Zielfoto-Programm für den Laptop (Prototyp). Es nimmt von einer Kamera nur eine
 ## Installation
 
 ```
-pip install opencv-python numpy
+pip install opencv-python numpy pillow
 ```
 
-Linux Mint, Python 3. Die Kamera wird direkt über V4L2 geöffnet.
+Linux Mint, Python 3. Pillow sorgt für glatte Schrift; ohne Pillow läuft das Programm mit einfacherer Schrift. Die Kamera wird direkt über V4L2 geöffnet.
 
 ## Start
 
@@ -36,6 +36,7 @@ Welche Nummer die Kamera hat: `ls /dev/video*` oder `v4l2-ctl --list-devices` (d
 | `--bahnen N` | Anzahl Bahnen | 4 |
 | `--bahn1 unten/oben` | Lage von Bahn 1 im Bild | unten |
 | `--beschneiden` | Zielfoto automatisch auf den Bereich mit Bewegung zuschneiden (sonst wird der ganze Puffer gezeigt) | aus |
+| `--ohne-korrektur` | Flackerkorrektur ausschalten (siehe unten) | aus (Korrektur ist an) |
 | `--sim`, `--test` | Simulation, Selbsttest ohne Fenster | |
 
 Beispiel Global-Shutter-Kamera: `python3 zielfoto.py --kamera 2 --breite 1280 --hoehe 800 --fps 120`. Welche Auflösungen die Kamera kann: `v4l2-ctl -d /dev/video2 --list-formats-ext`.
@@ -51,16 +52,18 @@ Beispiel Global-Shutter-Kamera: `python3 zielfoto.py --kamera 2 --breite 1280 --
 
 ## Bedienung
 
-Tasten gelten nur, wenn das Videofenster den Fokus hat (vorher einmal hineinklicken).
+Die wichtigsten Tasten stehen immer **im Fenster am unteren Rand** (Live-Ansicht und Zielfoto). Tasten gelten nur, wenn das Videofenster den Fokus hat (vorher einmal hineinklicken).
 
 **Live-Ansicht**
 
 | Eingabe | Wirkung |
 |---|---|
-| `a` / `d` | Ziellinie (gelb) nach links / rechts, `A` / `D` = 10 Pixel |
-| Linksklick | nächste blaue Bahnlinie an die Klickstelle ziehen |
-| `r` | Bahnlinien gleichmäßig zurücksetzen |
 | Leertaste | Bild einfrieren (Zielfoto) |
+| Klick ins Bild | nächste blaue Bahnlinie springt an die Klickstelle (bei 4 Bahnen gibt es 5 Linien: obere Außenlinie, 3 Trennlinien, untere Außenlinie) |
+| `+` / `-` | Anzahl Bahnen ändern (1 bis 8), Linien werden neu verteilt, danach auf die echten Bahnen ziehen |
+| `p` / `o` | Puffer 2 s länger / kürzer (2 bis 60 s), steht unten im Bild |
+| `r` | Bahnlinien gleichmäßig zurücksetzen |
+| `a` / `d` oder Pfeil links/rechts | gelbe Ziellinie 1 Pixel verschieben; `A` / `D` oder Bild hoch/runter: 10 Pixel |
 | `q` / Esc / X | Beenden |
 
 **Zielfoto**
@@ -68,19 +71,23 @@ Tasten gelten nur, wenn das Videofenster den Fokus hat (vorher einmal hineinklic
 | Eingabe | Wirkung |
 |---|---|
 | Linksklick | Marke setzen: Zeit der angeklickten Stelle für die Bahn dieser Höhe (Brust anklicken). Neuer Klick in derselben Bahn ersetzt die alte Marke |
-| Rechtsklick | letzte Marke löschen |
+| Rechtsklick | letzte Marke löschen, `c` alle Marken löschen |
 | `v` | automatischer Vorschlag (Vorderkante je Bahn), danach per Klick korrigieren |
-| `c` | alle Marken löschen |
-| `+` / `-` oder Mausrad | Zeitachse zoomen (Mausrad zoomt um die Mausposition) |
-| `,` / `.` | Ausschnitt nach links / rechts schieben, `<` / `>` schneller |
+| `b` | **Bahnlinien-Modus**: Klicks verschieben jetzt die Bahnlinien (nochmal `b` = fertig). Die Marken ordnen sich danach den Bahnen neu zu |
+| Pfeil hoch/runter oder `+` / `-` oder Mausrad | Zeitachse zoomen |
+| Pfeil links/rechts oder `,` / `.` | Ausschnitt schieben; Bild hoch/runter oder `<` / `>`: schneller |
 | `s` | als PNG speichern (mit Ergebnisliste), die Liste steht auch im Terminal |
 | Leertaste | zurück zur Live-Ansicht (Marken und Puffer werden gelöscht) |
+| `q` / Esc / X | Beenden |
 
 Die Liste unter dem Bild: Platz, Bahn und Abstand zum Ersten, zum Beispiel "2. Bahn 3 +0,043 s".
+
+Falls eine Taste nicht reagiert: Programm mit `--tastentest` starten, dann steht der Tastencode im Terminal.
 
 ## Aufbau
 
 - Die Kamera steht seitlich der Ziellinie, **erhöht** (etwa 2 bis 3 m) und schaut leicht schräg nach unten, damit die Bahnen im Bild übereinander liegen und sich nicht verdecken. Fest montiert (Stativ), nicht wackeln.
+- Die Ziellinie im Bild ist die gelbe Linie der Live-Ansicht. Damit sie auf der echten Ziellinie liegt, braucht der Boden eine sichtbare Markierung quer über alle Bahnen (z. B. ein Streifen helles Klebeband, oder die Lichtschranken selbst als Bezug). Auf grünem Hallenboden mit dunklen Linien fällt eine weiße Linie am besten auf.
 - Die Ziellinie muss im Bild senkrecht sein: Kamera gerade ausrichten und die gelbe Linie auf die Ziellinie schieben.
 - Möglichst hell, einfacher Hintergrund. Bei Kunstlicht und hoher Bildrate kann es flackern, in dunklen Hallen fällt die Bildrate. Die Live-Ansicht zeigt die tatsächliche Rate.
 - Ausgewertet wird die **Brust** des Läufers an der Linie.

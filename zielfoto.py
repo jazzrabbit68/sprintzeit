@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Zielfoto (Slit-Scan) - Prototyp 0.2 (mit Bahnen)
+Zielfoto (Slit-Scan) - Prototyp 0.3 (mit Bahnen)
 
 Die Kamera schaut quer auf die Ziellinie. Aus jedem Kamerabild wird nur ein senkrechter
 Streifen an der Ziellinie benutzt. Die Streifen werden nebeneinander gelegt: die Zeit laeuft
@@ -11,25 +11,28 @@ Start:   python3 zielfoto.py                 (Kamera 0, 4 Bahnen)
          python3 zielfoto.py --kamera 2 --bahnen 4
          python3 zielfoto.py --sim           (ohne Kamera, 4 simulierte Laeufer)
 
-Live-Fenster (erst ins Fenster klicken, damit es die Tasten bekommt):
-   a / d       Ziellinie nach links / rechts (A / D = 10 Pixel)
-   Linksklick  naechste blaue Linie an die Klickstelle ziehen (n+1 Linien: obere Aussenlinie,
-               Trennlinien, untere Aussenlinie; ausserhalb ist das Bild abgedunkelt)
-   r           Linien gleichmaessig zuruecksetzen
-   SPACE       Bild einfrieren (die letzten --puffer Sekunden, Standard 10 s, werden gezeigt)
-   q / Esc     Beenden
-Eingefrorenes Bild:
-   Linksklick  Zeit der angeklickten Stelle fuer die Bahn dieser Hoehe (Brust anklicken!);
-               ein neuer Klick in derselben Bahn ersetzt die alte Marke
-   Rechtsklick letzte Marke loeschen
-   v           automatische Vorschlaege (Vorderkante je Bahn), danach per Klick korrigieren
-   c           alle Marken loeschen
-   + / -       Zeitachse zoomen (auch Mausrad); , und . schieben den Ausschnitt, < und > schneller
-   s           Bild als PNG speichern (Ergebnisliste wird ins Bild geschrieben)
-   SPACE       zurueck zur Live-Ansicht
-Die Liste unter dem Bild zeigt Platz, Bahn und den Abstand zum Ersten.
+Die wichtigsten Tasten stehen immer im Fenster am unteren Rand. Alle Tasten:
+(erst ins Fenster klicken, damit es die Tasten bekommt)
+Live-Ansicht:
+   Leertaste        Bild einfrieren (die letzten --puffer Sekunden)
+   Klick ins Bild   naechste blaue Bahnlinie springt an die Klickstelle (5 Linien bei 4 Bahnen)
+   r                Bahnlinien gleichmaessig zuruecksetzen
+   a / d, Pfeil links/rechts    gelbe Ziellinie 1 Pixel (A / D, Bild hoch/runter: 10 Pixel)
+   q / Esc          Beenden
+Eingefrorenes Zielfoto:
+   Klick            Zeit der angeklickten Stelle fuer die Bahn dieser Hoehe (Brust anklicken!)
+   Rechtsklick      letzte Marke loeschen          c   alle Marken loeschen
+   v                automatische Vorschlaege (Vorderkante je Bahn), danach per Klick korrigieren
+   b                Bahnlinien-Modus: Klicks verschieben jetzt die Bahnlinien (nochmal b = fertig);
+                    die Marken ordnen sich danach neu den Bahnen zu
+   Pfeil hoch/runter oder + / -       Zeitachse zoomen (auch Mausrad)
+   Pfeil links/rechts oder , / .      Ausschnitt schieben (Bild hoch/runter oder < / >: schneller)
+   s                Bild als PNG speichern (Ergebnisliste wird ins Bild geschrieben)
+   Leertaste        zurueck zur Live-Ansicht
+   q / Esc          Beenden
+Mit --tastentest werden die Tastencodes im Terminal ausgegeben (falls eine Taste nicht reagiert).
 
-Benoetigt: pip install opencv-python numpy
+Benoetigt: pip install opencv-python numpy pillow   (pillow nur fuer glatte Schrift)
 """
 import argparse
 import atexit
@@ -41,7 +44,30 @@ import time
 import cv2
 import numpy as np
 
+try:                                   # fuer glatte Schrift (pip install pillow); ohne PIL: einfache OpenCV-Schrift
+    from PIL import Image, ImageDraw, ImageFont
+except ImportError:                    # pragma: no cover
+    Image = ImageDraw = ImageFont = None
+
 # ------------------------------------------------------------------ Quellen
+
+
+# Tastencodes von cv2.waitKeyEx fuer Sondertasten (GTK/X11, Qt, Windows). Buchstaben und Zeichen sind
+# normale ASCII-Werte. Wichtig: waitKeyEx statt waitKey()&0xFF, sonst werden die Pfeiltasten als
+# Buchstaben gelesen (Pfeil links = 'Q' = Beenden, Pfeil rechts = 'S' = Speichern).
+TASTEN = {
+    "links": {65361, 2424832, 16777234},
+    "hoch": {65362, 2490368, 16777235},
+    "rechts": {65363, 2555904, 16777236},
+    "runter": {65364, 2621440, 16777237},
+    "bild_hoch": {65365, 2162688, 16777238},
+    "bild_runter": {65366, 2228224, 16777239},
+}
+
+
+def zeichen(k):
+    """Taste als Zeichen (nur normale ASCII-Tasten, sonst leer)."""
+    return chr(k) if 0 < k < 256 else ""
 
 
 class KameraQuelle:
@@ -100,12 +126,13 @@ class SimQuelle:
     Die Vorderkante des ersten Laeufers erreicht x = ziel_x zur Zeit t_ziel (virtuelle Zeit)."""
 
     def __init__(self, fps=30.0, breite=640, hoehe=480, ziel_x=320, t_ziel=3.0,
-                 v_px_s=260.0, echtzeit=False, dauer=6.0, laeufer=None, farben=None, sprung=None):
+                 v_px_s=260.0, echtzeit=False, dauer=6.0, laeufer=None, farben=None, sprung=None, flackern=0.0):
         self.fps, self.b, self.h = fps, breite, hoehe
         self.ziel_x, self.t_ziel, self.v = ziel_x, t_ziel, v_px_s
         self.n, self.echtzeit, self.dauer = 0, echtzeit, dauer
         self.laeufer = laeufer
         self.farben = farben
+        self.flackern = flackern      # Amplitude des simulierten Hallenlicht-Flackerns (0..1)
         self.sprung = sprung          # (Zeit_s, Helligkeitsaenderung) wie eine Belichtungsregelung
         rng = np.random.default_rng(1)
         gx = np.linspace(90, 150, breite, dtype=np.float32)[None, :].repeat(hoehe, 0)
@@ -149,6 +176,8 @@ class SimQuelle:
                 for sgn in (0, 1):
                     d = int(0.2 * rumpf * np.sin(2 * np.pi * (ph + 0.5 * sgn)) * (2 if self.laeufer is None else 1))
                     cv2.line(fr, (x0 + rumpf // 2, hueft_y), (x0 + rumpf // 2 + d, fuss_y), (30, 30, 30), dick)
+        if self.flackern:
+            fr = np.clip(fr.astype(np.float32) * (1.0 + self.flackern * np.sin(2 * np.pi * 0.37 * self.n)), 0, 255).astype(np.uint8)
         self.n += 1
         return True, fr, (self.t0 + t) if not self.echtzeit else time.perf_counter()
 
@@ -229,13 +258,26 @@ def streifen(frame, x, halbbreite):
     return frame[:, x0:x1].mean(axis=1).astype(np.uint8)
 
 
-def baue_bild(puffer, richtung_rechts):
+def gleiche_helligkeit_an(bild):
+    """Flackerkorrektur: Helligkeitsschwankungen von Bild zu Bild (Hallenlicht, Belichtungsregelung)
+    zeigen sich als senkrechte Baender. Jede Spalte wird so skaliert, dass ihre mittlere Helligkeit
+    (Median ueber alle Zeilen, ein Laeufer verfaelscht ihn kaum) gleich bleibt."""
+    g = bild.astype(np.float32)
+    hell = np.median(g.mean(axis=2), axis=0)
+    ref = np.median(hell)
+    gain = np.clip(ref / np.maximum(hell, 1.0), 0.6, 1.6)
+    return np.clip(g * gain[None, :, None], 0, 255).astype(np.uint8)
+
+
+def baue_bild(puffer, richtung_rechts, flackerkorrektur=True):
     """puffer: Liste (t, Spalte). Rueckgabe: Bild (h, n, 3) und Zeitvektor je Spalte.
     richtung_rechts=True: Laeufer laufen im Kamerabild von links nach rechts. Dann kommt die
     Vorderkante in der Zeit zuerst; fuer ein natuerliches Bild wird die Zeitachse umgedreht
     (Zeit laeuft nach links)."""
     ts = np.array([p[0] for p in puffer])
     bild = np.stack([p[1] for p in puffer], axis=1)
+    if flackerkorrektur:
+        bild = gleiche_helligkeit_an(bild)
     if richtung_rechts:
         bild = bild[:, ::-1]
         ts = ts[::-1]
@@ -314,15 +356,105 @@ def zoom_aendern(off, zoom, neu, anker_x, ncols, vb=ANSICHT_BREITE):
 
 # ------------------------------------------------------------------ Darstellung
 
+_FONT_PFADE = {
+    False: ["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf", "DejaVuSans.ttf", "arial.ttf"],
+    True: ["/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "/usr/share/fonts/truetype/ubuntu/Ubuntu-B.ttf",
+           "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf", "DejaVuSans-Bold.ttf", "arialbd.ttf"],
+}
+_font_cache = {}
 
-def zeichne(bild, ts, marken, vorschlag_t, zoom, fps_mess, grenzen=None, unten_ist_1=True):
-    """Anzeigebild: Zielfoto + Zeitlineal + Bahntrennlinien + Marken + Ergebnisliste.
-    marken = Liste (Spaltenindex, Bahn)."""
+
+def _schrift(groesse, fett):
+    key = (groesse, fett)
+    if key not in _font_cache:
+        f = None
+        for pfad in _FONT_PFADE[fett]:
+            try:
+                f = ImageFont.truetype(pfad, groesse)
+                break
+            except Exception:
+                continue
+        if f is None:
+            try:
+                f = ImageFont.load_default(groesse)
+            except TypeError:
+                f = ImageFont.load_default()
+        _font_cache[key] = f
+    return _font_cache[key]
+
+
+def schreibe(img, texte):
+    """Texte glatt (antialiased) in ein BGR-Bild schreiben.
+    texte = Liste (Text, (x, y_oben), Groesse_px, (b, g, r), fett, mit_dunklem_Rand)."""
+    if not texte:
+        return img
+    if Image is None:                                  # Notloesung ohne Pillow (nur ASCII moeglich)
+        for t, (x, y), gr, farbe, fett, rand in texte:
+            for a, b in (("ä", "ae"), ("ö", "oe"), ("ü", "ue"), ("Ä", "Ae"), ("Ö", "Oe"), ("Ü", "Ue"), ("ß", "ss"),
+                         ("·", "|"), ("←", "<-"), ("→", "->"), ("↑", "hoch"), ("↓", "runter"), ("−", "-")):
+                t = t.replace(a, b)
+            cv2.putText(img, t, (x, y + gr), cv2.FONT_HERSHEY_SIMPLEX, gr / 26.0, farbe, 2 if fett else 1, cv2.LINE_AA)
+        return img
+    pil = Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
+    d = ImageDraw.Draw(pil)
+    for t, (x, y), gr, farbe, fett, rand in texte:
+        d.text((x, y), t, font=_schrift(gr, fett), fill=(farbe[2], farbe[1], farbe[0]),
+               stroke_width=2 if rand else 0, stroke_fill=(0, 0, 0))
+    return cv2.cvtColor(np.array(pil), cv2.COLOR_RGB2BGR)
+
+
+LIVE_HINWEISE = ["Leertaste = einfrieren", "Klick = nächste Bahnlinie dorthin ziehen", "r = Bahnlinien zurücksetzen",
+                 "+ − = Anzahl Bahnen", "p o = Puffer länger/kürzer","a d / ← → = Ziellinie (Shift: 10 px)", "q = Ende"]
+FROZEN_HINWEISE = ["Klick = Zeit der Bahn markieren (Brust)", "Rechtsklick = Marke weg", "↑ ↓ / + − = Zoom",
+                   "← → / , . = schieben", "v = Vorschlag", "b = Bahnlinien ändern", "c = Marken löschen",
+                   "s = speichern", "Leertaste = zurück zu Live", "q = Ende"]
+LINIEN_HINWEISE = ["BAHNLINIEN-MODUS:  ins Bild klicken, die nächste Linie springt dorthin", "b = fertig"]
+
+
+def text_breite(t, groesse, fett=False):
+    if Image is None:
+        return int(len(t) * groesse * 0.55)
+    return int(_schrift(groesse, fett).getlength(t))
+
+
+def umbrechen(items, breite, groesse, sep="   ·   "):
+    """Hinweise so auf Zeilen verteilen, dass keine Zeile breiter als breite wird."""
+    zeilen, akt = [], ""
+    for it in items:
+        probe = it if not akt else akt + sep + it
+        if akt and text_breite(probe, groesse) > breite - 24:
+            zeilen.append(akt)
+            akt = it
+        else:
+            akt = probe
+    if akt:
+        zeilen.append(akt)
+    return zeilen
+
+
+def marken_zu_bahnen(marken_xy, grenzen, unten_ist_1):
+    """Marken (Spalte, y) -> (Spalte, Bahn). Die Bahn ergibt sich aus der Hoehe y und den aktuellen
+    Bahnlinien; je Bahn zaehlt die zuletzt gesetzte Marke."""
+    d = {}
+    for idx, y in marken_xy:
+        b = bahn_von_y(y, grenzen, unten_ist_1)
+        if b is not None:
+            d[b] = (idx, b)
+    return list(d.values())
+
+
+def zeichne(bild, ts, marken, vorschlag_t, zoom, fps_mess, grenzen=None, unten_ist_1=True, off=0, vb=None,
+            hinweise=None, linienmodus=False):
+    """Anzeigebild: Zielfoto + Zeitlineal + Bahnlinien + Marken + Ergebnisliste.
+    marken = Liste (Spaltenindex, Bahn). off/vb: nur den Ausschnitt ab Pixel off in Breite vb zeigen;
+    Beschriftungen (Bahnnamen, Ergebnisse) bleiben dabei immer am linken Fensterrand stehen."""
     h, n = bild.shape[:2]
     gross = cv2.resize(bild, (n * zoom, h), interpolation=cv2.INTER_NEAREST)
     breite = gross.shape[1]
-    lineal = np.full((46, breite, 3), 245, np.uint8)
+    lineal = np.full((52, breite, 3), 245, np.uint8)
     rel = ts - ts.min()
+    skala = []                                          # (Text, x_absolut) Zahlen am Lineal
     for i in range(1, n):
         a, b = rel[i - 1], rel[i]
         for k in range(int(min(a, b) * 10) + 1, int(max(a, b) * 10) + 1):
@@ -330,9 +462,7 @@ def zeichne(bild, ts, marken, vorschlag_t, zoom, fps_mess, grenzen=None, unten_i
             lang = (k % 5 == 0)
             cv2.line(lineal, (x, 0), (x, 14 if lang else 7), (0, 0, 0), 1)
             if lang:
-                cv2.putText(lineal, "%.1f" % (k / 10.0), (x + 3, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 0), 1)
-    cv2.putText(lineal, "Zeit in s (Bild-Takt ca. %.0f ms, Messwert %.1f Bilder/s)" % (1000.0 / max(fps_mess, 1), fps_mess),
-                (6, 42), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (90, 90, 90), 1)
+                skala.append(("%.1f" % (k / 10.0), x + 3))
 
     # (Die gelbe Linie gibt es nur in der Live-Ansicht. Im Zielfoto ist das ganze Bild die Ziellinie,
     #  Vorschlaege fuer die Zeit kommen mit der Taste v.)
@@ -340,29 +470,52 @@ def zeichne(bild, ts, marken, vorschlag_t, zoom, fps_mess, grenzen=None, unten_i
         abdunkeln(gross, grenzen)
         for g in grenzen:
             cv2.line(gross, (0, min(g, h - 1)), (breite, min(g, h - 1)), (255, 160, 0), 1)
-        for bahn in range(1, len(grenzen)):
-            y0, y1 = band_von_bahn(bahn, grenzen, h, unten_ist_1)
-            cv2.putText(gross, "Bahn %d" % bahn, (4, y0 + 16), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 160, 0), 1)
     for idx, bahn in marken:
         x = idx * zoom
-        if grenzen:
-            y0, y1 = band_von_bahn(bahn, grenzen, h, unten_ist_1)
-        else:
-            y0, y1 = 0, h
+        y0, y1 = band_von_bahn(bahn, grenzen, h, unten_ist_1) if grenzen else (0, h)
         cv2.line(gross, (x, y0), (x, y1), (0, 0, 255), 2)
 
+    # Ausschnitt waagerecht
+    if vb is None:
+        vb, off = breite, 0
+    off = klemme_offset(off, breite, vb)
+    b_aus = min(vb, breite)
+    bild_t = gross[:, off:off + b_aus]
+    lineal_t = lineal[:, off:off + b_aus]
+
+    # Ergebnisliste mit fester Hoehe (Fenstergroesse aendert sich beim Markieren nicht)
+    nb = (len(grenzen) - 1) if grenzen else 4
     res = ergebnisse(marken, ts)
-    zeilen = []
-    for platz, bahn, t, dt in res:
-        zeilen.append("%d. Bahn %d   %s" % (platz, bahn, "Erster" if platz == 1 else "+" + zahl(dt) + " s"))
-    panel_h = 24 * max(1, len(zeilen)) + 8
-    panel = np.full((panel_h, breite, 3), 255, np.uint8)
-    if not zeilen:
-        cv2.putText(panel, "Marken: Brust jedes Laeufers anklicken (v = automatischer Vorschlag)", (6, 20),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (90, 90, 90), 1)
-    for i, z in enumerate(zeilen):
-        cv2.putText(panel, z, (6, 20 + 24 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 200), 2)
-    return np.vstack([gross, lineal, panel])
+    items = LINIEN_HINWEISE if linienmodus else hinweise
+    hz = umbrechen(items, b_aus, 15) if items else []
+    hint_h = (22 * len(hz) + 10) if hz else 0
+    panel = np.full((34 * max(nb, 1) + 12 + hint_h, b_aus, 3), 255, np.uint8)
+    if hz:                                                   # feine Trennlinie ueber den Hinweisen
+        cv2.line(panel, (0, 34 * max(nb, 1) + 10), (b_aus, 34 * max(nb, 1) + 10), (210, 210, 210), 1)
+
+    ausg = np.vstack([bild_t, lineal_t, panel])
+    texte = []
+    for z, x in skala:                                   # Zahlen am Lineal wandern mit dem Ausschnitt
+        xx = x - off
+        if -40 < xx < b_aus:
+            texte.append((z, (xx, h + 14), 15, (0, 0, 0), False, False))
+    texte.append(("Zeit in s   (Bildtakt ca. %.0f ms, %.1f Bilder/s)" % (1000.0 / max(fps_mess, 1), fps_mess),
+                  (8, h + 33), 14, (110, 110, 110), False, False))
+    if grenzen:
+        for bahn in range(1, len(grenzen)):
+            y0, y1 = band_von_bahn(bahn, grenzen, h, unten_ist_1)
+            texte.append(("Bahn %d" % bahn, (8, y0 + 4), 17, (255, 210, 120), True, True))
+    y_panel = h + 52 + 6
+    if not res:
+        texte.append(("Brust jedes Läufers anklicken   (v = automatischer Vorschlag)", (10, y_panel + 4), 18,
+                      (110, 110, 110), False, False))
+    for i, (platz, bahn, t, dt) in enumerate(res):
+        zeile = "%d.  Bahn %d      %s" % (platz, bahn, "Erster" if platz == 1 else "+" + zahl(dt) + " s")
+        texte.append((zeile, (10, y_panel + 34 * i), 24, (0, 0, 190), True, False))
+    for i, z in enumerate(hz):
+        texte.append((z, (10, y_panel + 34 * max(nb, 1) + 10 + 22 * i), 15,
+                      (0, 110, 230) if linienmodus else (90, 90, 90), linienmodus, False))
+    return schreibe(ausg, texte)
 
 
 # ------------------------------------------------------------------ Programm
@@ -387,6 +540,9 @@ def main():
                     help="Wo liegt Bahn 1 im Bild (Standard: unten = der Kamera am naechsten)")
     ap.add_argument("--beschneiden", action="store_true",
                     help="Zielfoto automatisch auf den Bereich mit Bewegung zuschneiden (sonst: ganzer Puffer)")
+    ap.add_argument("--ohne-korrektur", action="store_true",
+                    help="Flackerkorrektur (Helligkeit je Bildspalte angleichen) ausschalten")
+    ap.add_argument("--tastentest", action="store_true", help="Tastencodes im Terminal ausgeben")
     ap.add_argument("--sim", action="store_true", help="simulierte Laeufer statt Kamera")
     ap.add_argument("--test", action="store_true", help="Selbsttest ohne Fenster (mit --sim)")
     args = ap.parse_args()
@@ -410,7 +566,7 @@ def main():
         puffer = list(puffer)
         if args.beschneiden:
             puffer = beschneide(puffer, grenzen, unten1)
-        bild, ts = baue_bild(puffer, richtung_rechts)
+        bild, ts = baue_bild(puffer, richtung_rechts, not args.ohne_korrektur)
         a = aktivitaet(bild, ts)
         return bild, ts, (a[1] if a else None)
 
@@ -443,18 +599,23 @@ def main():
 
     cv2.namedWindow("Zielfoto", cv2.WINDOW_NORMAL)
     eingefroren = None   # (bild, ts, vorschlag_t, zoom)
-    marken = []          # Liste (Spaltenindex, Bahn)
+    marken = []          # Liste (Spaltenindex, y); die Bahn ergibt sich aus der Hoehe y und den Bahnlinien
+    modus = {"linien": False}
     fps_m = 0.0
     letzte_anzeige = 0.0
     ansicht = {"off": 0}      # waagerechter Versatz des angezeigten Ausschnitts im Zielfoto
+    form = None               # zuletzt eingestellte Fenstergroesse ('live' oder (hoehe, breite))
+
+    def linie_verschieben(my):
+        i = int(np.argmin([abs(g - my) for g in grenzen]))
+        grenzen[i] = int(my)
+        grenzen.sort()
 
     def maus(ev, mx, my, flags, param):
         nonlocal eingefroren
-        if eingefroren is None:                               # Live: Bahntrennlinie verschieben
+        if eingefroren is None:                               # Live: naechste Bahnlinie verschieben
             if ev == cv2.EVENT_LBUTTONDOWN and grenzen:
-                i = int(np.argmin([abs(g - my) for g in grenzen]))
-                grenzen[i] = int(my)
-                grenzen.sort()
+                linie_verschieben(my)
             return
         bild, ts_, tv_, zoom = eingefroren
         if ev == cv2.EVENT_MOUSEWHEEL:                           # Mausrad: Zoom um die Mausposition
@@ -469,10 +630,13 @@ def main():
                 eingefroren = (bild, ts_, tv_, neu)
             return
         if ev == cv2.EVENT_LBUTTONDOWN and my < bild.shape[0]:
+            if modus["linien"]:                                   # Bahnlinien-Modus: Linie verschieben
+                linie_verschieben(my)
+                return
             idx = int(min(max((mx + ansicht["off"]) // zoom, 0), bild.shape[1] - 1))
             bahn = bahn_von_y(my, grenzen, unten1)
             if bahn is not None:
-                marken[:] = [m for m in marken if m[1] != bahn] + [(idx, bahn)]
+                marken[:] = [m for m in marken if bahn_von_y(m[1], grenzen, unten1) != bahn] + [(idx, int(my))]
         elif ev == cv2.EVENT_RBUTTONDOWN and marken:
             marken.pop()
 
@@ -489,6 +653,7 @@ def main():
         bild, ts, tv = auswerten(ring)
         zoom = max(1, min(6, ANSICHT_BREITE // bild.shape[1]))
         marken.clear()
+        modus["linien"] = False
         ansicht["off"] = 0
         return (bild, ts, tv, zoom)
 
@@ -519,64 +684,111 @@ def main():
             for g in grenzen:
                 gg = min(g, anz.shape[0] - 1)
                 cv2.line(anz, (0, gg), (anz.shape[1], gg), (255, 160, 0), 1)
+            texte = []
             for bahn in range(1, nb + 1):
                 y0, y1 = band_von_bahn(bahn, grenzen, anz.shape[0], unten1)
-                cv2.putText(anz, "Bahn %d" % bahn, (4, y0 + 16), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 160, 0), 1)
-            cv2.putText(anz, "%.0f Bilder/s  Linie x=%d  SPACE=einfrieren  Klick: Bahnlinie schieben" % (fps_m, x),
-                        (8, anz.shape[0] - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
+                texte.append(("Bahn %d" % bahn, (8, y0 + 4), 17, (255, 210, 120), True, True))
+            # Tastenhinweise als dunkle Leiste unten
+            hz = umbrechen(LIVE_HINWEISE, anz.shape[1], 14)
+            leiste = 20 * len(hz) + 8
+            y_l = anz.shape[0] - leiste
+            anz[y_l:] = (anz[y_l:] * 0.3).astype(np.uint8)
+            for i_, z in enumerate(hz):
+                texte.append((z, (10, y_l + 4 + 20 * i_), 14, (235, 235, 235), False, False))
+            texte.append(("%.0f Bilder/s   Linie x=%d   Puffer %d s" % (fps_m, x, args.puffer), (8, y_l - 24), 15, (0, 255, 255), False, True))
+            anz = schreibe(anz, texte)
+            if form != "live":                     # Fenster auf die Bildgroesse bringen (Schrift bleibt scharf)
+                try:
+                    cv2.resizeWindow("Zielfoto", anz.shape[1], anz.shape[0])
+                except cv2.error:
+                    pass
+                form = "live"
             cv2.imshow("Zielfoto", anz)
-            k = cv2.waitKey(1) & 0xFF
-            if k in (ord("q"), ord("Q"), 27) or fenster_zu():
+            k = cv2.waitKeyEx(1)
+            c = zeichen(k)
+            if args.tastentest and k not in (-1, 255):
+                print("Taste: Code", k, repr(c))
+            if c in ("q", "Q") or k == 27 or fenster_zu():
                 break
-            if k == ord("a"):
+            if c == "a" or k in TASTEN["links"]:
                 x = max(0, x - 1)
-            elif k == ord("d"):
+            elif c == "d" or k in TASTEN["rechts"]:
                 x = min(fr.shape[1] - 1, x + 1)
-            elif k == ord("A"):
+            elif c == "A" or k in TASTEN["bild_hoch"]:
                 x = max(0, x - 10)
-            elif k == ord("D"):
+            elif c == "D" or k in TASTEN["bild_runter"]:
                 x = min(fr.shape[1] - 1, x + 10)
-            elif k == ord("r"):
+            elif c == "r":
                 grenzen[:] = bahngrenzen_standard(fr.shape[0], nb)
+            elif c in ("p", "o"):                   # Puffer laenger / kuerzer (2 s Schritte, 2 bis 60 s)
+                args.puffer = min(60, args.puffer + 2) if c == "p" else max(2, args.puffer - 2)
+                print("Puffer:", args.puffer, "s")
+            elif c in ("+", "=", "-", "_"):         # Bahnzahl im Betrieb aendern (Linien werden neu verteilt)
+                nb = min(8, nb + 1) if c in ("+", "=") else max(1, nb - 1)
+                grenzen[:] = bahngrenzen_standard(fr.shape[0], nb)
+                marken.clear()
+                print("Bahnen:", nb)
             elif k == 32 and len(ring) > 10:
                 eingefroren = einfrieren()
         else:
             bild, ts, tv, zoom = eingefroren
-            voll = zeichne(bild, ts, marken, tv, zoom, fps_m or (q.fps if args.sim else 30), grenzen, unten1)
-            ansicht["off"] = klemme_offset(ansicht["off"], voll.shape[1])
-            cv2.imshow("Zielfoto", voll[:, ansicht["off"]:ansicht["off"] + ANSICHT_BREITE])
-            k = cv2.waitKey(30) & 0xFF
-            if k in (ord("q"), ord("Q"), 27) or fenster_zu():
+            ansicht["off"] = klemme_offset(ansicht["off"], bild.shape[1] * zoom)
+            mb = marken_zu_bahnen(marken, grenzen, unten1)
+            voll = zeichne(bild, ts, mb, tv, zoom, fps_m or (q.fps if args.sim else 30), grenzen, unten1,
+                           off=ansicht["off"], vb=ANSICHT_BREITE, hinweise=FROZEN_HINWEISE,
+                           linienmodus=modus["linien"])
+            if form != voll.shape[:2]:
+                try:
+                    cv2.resizeWindow("Zielfoto", voll.shape[1], voll.shape[0])
+                except cv2.error:
+                    pass
+                form = voll.shape[:2]
+            cv2.imshow("Zielfoto", voll)
+            k = cv2.waitKeyEx(30)
+            c = zeichen(k)
+            if args.tastentest and k not in (-1, 255):
+                print("Taste: Code", k, repr(c))
+            schritt = max(60, ANSICHT_BREITE // 6)
+            if c in ("q", "Q") or k == 27 or fenster_zu():
                 break
             if k == 32:                      # zurueck zur Live-Ansicht
                 eingefroren = None
+                form = None
                 ring.clear()
                 zeiten.clear()
-            elif k == ord("v"):
-                marken[:] = auto_marken(bild, ts, grenzen, unten1)
-            elif k == ord("c"):
+            elif c == "v":
+                marken[:] = [(idx_, sum(band_von_bahn(b_, grenzen, bild.shape[0], unten1)) // 2)
+                             for idx_, b_ in auto_marken(bild, ts, grenzen, unten1)]
+            elif c == "c":
                 marken.clear()
-            elif k in (ord("+"), ord("=")):                  # Zoom in (um die Mitte des Ausschnitts)
+            elif c == "b":
+                modus["linien"] = not modus["linien"]
+            elif c in ("+", "=") or k in TASTEN["hoch"]:         # Zoom in (um die Mitte des Ausschnitts)
                 neu, off = zoom_aendern(ansicht["off"], zoom, zoom + max(1, zoom // 4), ANSICHT_BREITE // 2, bild.shape[1])
                 ansicht["off"] = off
                 eingefroren = (bild, ts, tv, neu)
-            elif k in (ord("-"), ord("_")):                  # Zoom out
+            elif c in ("-", "_") or k in TASTEN["runter"]:       # Zoom out
                 neu, off = zoom_aendern(ansicht["off"], zoom, zoom - max(1, zoom // 4), ANSICHT_BREITE // 2, bild.shape[1])
                 ansicht["off"] = off
                 eingefroren = (bild, ts, tv, neu)
-            elif k == ord(","):                              # Ausschnitt nach links / rechts schieben
-                ansicht["off"] -= 200
-            elif k == ord("."):
-                ansicht["off"] += 200
-            elif k == ord("<"):
-                ansicht["off"] -= 800
-            elif k == ord(">"):
-                ansicht["off"] += 800
-            elif k == ord("s"):
-                name = time.strftime("zielfoto_%Y%m%d_%H%M%S.png")
-                cv2.imwrite(name, zeichne(bild, ts, marken, tv, zoom, fps_m or 30, grenzen, unten1))
+            elif c == "," or k in TASTEN["links"]:               # Ausschnitt nach links / rechts schieben
+                ansicht["off"] -= schritt
+            elif c == "." or k in TASTEN["rechts"]:
+                ansicht["off"] += schritt
+            elif c == "<" or k in TASTEN["bild_hoch"]:
+                ansicht["off"] -= 4 * schritt
+            elif c == ">" or k in TASTEN["bild_runter"]:
+                ansicht["off"] += 4 * schritt
+            elif c == "s":
+                import os
+                tag = time.strftime("%Y%m%d")
+                nr = 1
+                while os.path.exists("zielfoto_%s_%03d.png" % (tag, nr)):
+                    nr += 1
+                name = "zielfoto_%s_%03d.png" % (tag, nr)
+                cv2.imwrite(name, zeichne(bild, ts, mb, tv, zoom, fps_m or 30, grenzen, unten1))
                 print("gespeichert:", name)
-                for platz, bahn, t_, dt in ergebnisse(marken, ts):
+                for platz, bahn, t_, dt in ergebnisse(mb, ts):
                     print("  %d. Bahn %d  %s" % (platz, bahn, "Erster" if platz == 1 else "+" + zahl(dt) + " s"))
     q.ende()
     cv2.destroyAllWindows()
