@@ -1,4 +1,4 @@
-# Sprintzeitmessung mit zwei ESP32 (Version 0.1)
+# Sprintzeitmessung mit zwei ESP32 (Version 0.1) + Zielfotoauswertung mit Webcam
 
 Zwei Tore (Start und Ziel), je ein ESP32 mit Omron-Lichtschranke. Das Ziel-Tor spannt ein WLAN auf und zeigt die Zeit auf einer Webseite an (Handy oder Notebook).
 
