@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Zielfoto (Slit-Scan) - Prototyp 0.3 (mit Bahnen)
+Zielfoto (Slit-Scan) - Prototyp 0.4 (mit Bahnen, Kopplung an die Zeitmessung)
 
 Die Kamera schaut quer auf die Ziellinie. Aus jedem Kamerabild wird nur ein senkrechter
 Streifen an der Ziellinie benutzt. Die Streifen werden nebeneinander gelegt: die Zeit laeuft
@@ -10,6 +10,7 @@ Die Bahnen liegen im Bild uebereinander (Kamera erhoeht, schraeg von oben, siehe
 Start:   python3 zielfoto.py                 (Kamera 0, 4 Bahnen)
          python3 zielfoto.py --kamera 2 --bahnen 4
          python3 zielfoto.py --sim           (ohne Kamera, 4 simulierte Laeufer)
+         python3 zielfoto.py --esp 192.168.4.1 --tor-bahn 1   (Zeit seit Start vom ESP32-Zieltor, siehe README)
 
 Die wichtigsten Tasten stehen immer im Fenster am unteren Rand. Alle Tasten:
 (erst ins Fenster klicken, damit es die Tasten bekommt)
@@ -37,9 +38,12 @@ Benoetigt: pip install opencv-python numpy pillow   (pillow nur fuer glatte Schr
 import argparse
 import atexit
 import collections
+import json
 import signal
 import sys
+import threading
 import time
+import urllib.request
 
 import cv2
 import numpy as np
@@ -236,6 +240,81 @@ def auto_marken(bild, ts, grenzen, unten_ist_1):
         if a:
             out.append((a[0], bahn))
     return out
+
+
+class EspQuelle:
+    """Fragt die Zeitmessung (ESP32, Webseite /status) im Hintergrund ab. Sobald dort eine neue Zeit
+    fertig ist (Zaehler 'n' aendert sich), steht sie in self.neu. Das Laptop-WLAN muss dazu im WLAN
+    des ESP32 sein (Adresse meist 192.168.4.1). Verbindungsabbrueche sind unkritisch: es wird weiter
+    versucht, die Anzeige im Fenster zeigt den Zustand."""
+
+    def __init__(self, adresse, intervall=0.25, timeout=1.0):
+        self.url = "http://%s/status" % adresse
+        self.intervall, self.timeout = intervall, timeout
+        self.lock = threading.Lock()
+        self.ok = False
+        self.zuletzt_ok = 0.0
+        self.n = None                    # letzter bekannter Ergebniszaehler (None = noch nichts gesehen)
+        self.neu = []                    # neue Ergebnisse, noch nicht abgeholt
+        self.letztes = None              # zuletzt empfangenes Ergebnis
+        self.stop = False
+        threading.Thread(target=self._lauf, daemon=True).start()
+
+    @staticmethod
+    def auswerten_status(d):
+        """JSON des ESP -> (n, Ergebnis oder None). h[0] = neuester Lauf [gesamt_us, split0, split1, modus]."""
+        n = int(d["n"])
+        h = d.get("h") or []
+        erg = None
+        if h:
+            g, s0, s1, md = h[0][:4]
+            erg = {"n": n, "gesamt": g / 1e6, "split": [s0 / 1e6, s1 / 1e6], "modus": int(md)}
+        return n, erg
+
+    def verarbeite(self, d, jetzt):
+        n, erg = self.auswerten_status(d)
+        with self.lock:
+            self.ok = True
+            self.zuletzt_ok = jetzt
+            if self.n is not None and n != self.n and erg is not None and n > self.n:
+                erg["t_an"] = jetzt      # Ankunftszeit am Laptop (gleiche Uhr wie die Kamerabilder)
+                self.neu.append(erg)
+                self.letztes = erg
+            self.n = n                   # beim ersten Mal / nach ESP-Neustart nur neu abgleichen
+
+    def _lauf(self):
+        while not self.stop:
+            try:
+                with urllib.request.urlopen(self.url, timeout=self.timeout) as r:
+                    d = json.loads(r.read().decode("utf-8", "replace"))
+                self.verarbeite(d, time.perf_counter())
+            except Exception:
+                with self.lock:
+                    self.ok = False
+            time.sleep(self.intervall)
+
+    def hole_neu(self):
+        with self.lock:
+            out, self.neu = self.neu, []
+        return out
+
+    def status(self):
+        with self.lock:
+            return self.ok, self.letztes
+
+
+def siegerzeiten(marken, ts, tor_bahn, erg):
+    """Zeit je Bahn (Sekunden seit Start) aus der Zeit des Zieltors und den Marken im Zielfoto.
+    marken: Liste (Spalte, Bahn). Das Zieltor steht in Bahn tor_bahn; deren Marke ist der Bezug:
+    Zeit(Bahn) = Zieltorzeit + (Zeit der Marke - Zeit der Bezugsmarke). Die Kameraverzoegerung faellt
+    dadurch heraus. Rueckgabe: dict Bahn -> Zeit, oder None, wenn in der Tor-Bahn noch keine Marke ist."""
+    if not erg:
+        return None
+    ref = [m for m in marken if m[1] == tor_bahn]
+    if not ref:
+        return None
+    t_ref = ts[ref[0][0]]
+    return {b: erg["gesamt"] + (ts[idx] - t_ref) for idx, b in marken}
 
 
 def ergebnisse(marken, ts):
@@ -445,7 +524,7 @@ def marken_zu_bahnen(marken_xy, grenzen, unten_ist_1):
 
 
 def zeichne(bild, ts, marken, vorschlag_t, zoom, fps_mess, grenzen=None, unten_ist_1=True, off=0, vb=None,
-            hinweise=None, linienmodus=False):
+            hinweise=None, linienmodus=False, erg=None, tor_bahn=1):
     """Anzeigebild: Zielfoto + Zeitlineal + Bahnlinien + Marken + Ergebnisliste.
     marken = Liste (Spaltenindex, Bahn). off/vb: nur den Ausschnitt ab Pixel off in Breite vb zeigen;
     Beschriftungen (Bahnnamen, Ergebnisse) bleiben dabei immer am linken Fensterrand stehen."""
@@ -482,16 +561,20 @@ def zeichne(bild, ts, marken, vorschlag_t, zoom, fps_mess, grenzen=None, unten_i
     b_aus = min(vb, breite)
     bild_t = gross[:, off:off + b_aus]
     lineal_t = lineal[:, off:off + b_aus]
+    b_voll = max(b_aus, 760)                                 # schmale Zielfotos: Fenster trotzdem breit genug fuer Text
+    if b_voll > b_aus:
+        bild_t = np.pad(bild_t, ((0, 0), (0, b_voll - b_aus), (0, 0)), constant_values=30)
+        lineal_t = np.pad(lineal_t, ((0, 0), (0, b_voll - b_aus), (0, 0)), constant_values=245)
 
     # Ergebnisliste mit fester Hoehe (Fenstergroesse aendert sich beim Markieren nicht)
     nb = (len(grenzen) - 1) if grenzen else 4
     res = ergebnisse(marken, ts)
     items = LINIEN_HINWEISE if linienmodus else hinweise
-    hz = umbrechen(items, b_aus, 15) if items else []
+    hz = umbrechen(items, b_voll, 15) if items else []
     hint_h = (22 * len(hz) + 10) if hz else 0
-    panel = np.full((34 * max(nb, 1) + 12 + hint_h, b_aus, 3), 255, np.uint8)
+    panel = np.full((34 * max(nb, 1) + 12 + hint_h, b_voll, 3), 255, np.uint8)
     if hz:                                                   # feine Trennlinie ueber den Hinweisen
-        cv2.line(panel, (0, 34 * max(nb, 1) + 10), (b_aus, 34 * max(nb, 1) + 10), (210, 210, 210), 1)
+        cv2.line(panel, (0, 34 * max(nb, 1) + 10), (b_voll, 34 * max(nb, 1) + 10), (210, 210, 210), 1)
 
     ausg = np.vstack([bild_t, lineal_t, panel])
     texte = []
@@ -501,6 +584,14 @@ def zeichne(bild, ts, marken, vorschlag_t, zoom, fps_mess, grenzen=None, unten_i
             texte.append((z, (xx, h + 14), 15, (0, 0, 0), False, False))
     texte.append(("Zeit in s   (Bildtakt ca. %.0f ms, %.1f Bilder/s)" % (1000.0 / max(fps_mess, 1), fps_mess),
                   (8, h + 33), 14, (110, 110, 110), False, False))
+    sz = siegerzeiten(marken, ts, tor_bahn, erg)
+    if erg:
+        if sz is None:
+            texte.append(("Zieltor: %s s   -> Marke in Bahn %d setzen" % (
+                zahl(erg["gesamt"]), tor_bahn), (400, h + 33), 14, (200, 90, 0), True, False))
+        else:
+            texte.append(("Zieltor: %s s (Bahn %d)" % (zahl(erg["gesamt"]), tor_bahn),
+                          (400, h + 33), 14, (0, 130, 0), True, False))
     if grenzen:
         for bahn in range(1, len(grenzen)):
             y0, y1 = band_von_bahn(bahn, grenzen, h, unten_ist_1)
@@ -510,7 +601,11 @@ def zeichne(bild, ts, marken, vorschlag_t, zoom, fps_mess, grenzen=None, unten_i
         texte.append(("Brust jedes Läufers anklicken   (v = automatischer Vorschlag)", (10, y_panel + 4), 18,
                       (110, 110, 110), False, False))
     for i, (platz, bahn, t, dt) in enumerate(res):
-        zeile = "%d.  Bahn %d      %s" % (platz, bahn, "Erster" if platz == 1 else "+" + zahl(dt) + " s")
+        if sz is not None:
+            zeile = "%d.  Bahn %d      %s s%s" % (platz, bahn, zahl(sz[bahn]),
+                                                 "" if platz == 1 else "   (+" + zahl(dt) + ")")
+        else:
+            zeile = "%d.  Bahn %d      %s" % (platz, bahn, "Erster" if platz == 1 else "+" + zahl(dt) + " s")
         texte.append((zeile, (10, y_panel + 34 * i), 24, (0, 0, 190), True, False))
     for i, z in enumerate(hz):
         texte.append((z, (10, y_panel + 34 * max(nb, 1) + 10 + 22 * i), 15,
@@ -542,6 +637,16 @@ def main():
                     help="Zielfoto automatisch auf den Bereich mit Bewegung zuschneiden (sonst: ganzer Puffer)")
     ap.add_argument("--ohne-korrektur", action="store_true",
                     help="Flackerkorrektur (Helligkeit je Bildspalte angleichen) ausschalten")
+    ap.add_argument("--esp", metavar="ADRESSE", default=None,
+                    help="Kopplung an die Zeitmessung: Adresse des ESP32, meist 192.168.4.1 (Laptop im ESP-WLAN)")
+    ap.add_argument("--tor-bahn", type=int, default=1,
+                    help="Bahn, in der das Zieltor (Lichtschranke) steht (Bezug fuer die Zeit), Standard 1")
+    ap.add_argument("--nachlauf", type=float, default=1.5,
+                    help="Sekunden, die nach der Zieltor-Zeit noch weiter aufgenommen wird, bevor automatisch "
+                         "eingefroren wird (Nachzuegler); 0 = nicht automatisch einfrieren")
+    ap.add_argument("--drehen", choices=["links", "rechts", "180"], default=None,
+                    help="Kamerabild drehen: 'links' = Bild 90 Grad gegen den Uhrzeigersinn (Kamera wurde von "
+                         "hinten gesehen gegen den Uhrzeigersinn gedreht), 'rechts' = im Uhrzeigersinn, '180' = auf den Kopf")
     ap.add_argument("--tastentest", action="store_true", help="Tastencodes im Terminal ausgeben")
     ap.add_argument("--sim", action="store_true", help="simulierte Laeufer statt Kamera")
     ap.add_argument("--test", action="store_true", help="Selbsttest ohne Fenster (mit --sim)")
@@ -555,6 +660,18 @@ def main():
                       laeufer=standard_laeufer(args.hoehe, nb, unten1))
     else:
         q = KameraQuelle(args.kamera, args.breite, args.hoehe, args.fps)
+
+    dreh_code = {"links": cv2.ROTATE_90_COUNTERCLOCKWISE, "rechts": cv2.ROTATE_90_CLOCKWISE,
+                 "180": cv2.ROTATE_180}.get(args.drehen)
+    if args.drehen in ("links", "rechts"):      # nach dem Drehen sind Breite und Hoehe vertauscht
+        args.breite, args.hoehe = args.hoehe, args.breite
+    quelle_lies = q.lies
+
+    def lies():
+        ok, fr, t = quelle_lies()
+        if ok and dreh_code is not None:
+            fr = cv2.rotate(fr, dreh_code)
+        return ok, fr, t
 
     x = int(args.linie * args.breite)
     ring = collections.deque()
@@ -572,7 +689,7 @@ def main():
 
     if args.test:
         while True:
-            ok, fr, t = q.lies()
+            ok, fr, t = lies()
             if not ok:
                 break
             ring.append((t, streifen(fr, x, args.streifen)))
@@ -597,6 +714,8 @@ def main():
         print("zielfoto_test.png geschrieben ->", "ALLES OK" if not schlecht else "FEHLER")
         return
 
+    esp = EspQuelle(args.esp) if args.esp else None
+    erg_info = {"erg": None, "faellig": None}   # Zeit des Zieltors zum eingefrorenen Bild / Zeitpunkt des Auto-Einfrierens
     cv2.namedWindow("Zielfoto", cv2.WINDOW_NORMAL)
     eingefroren = None   # (bild, ts, vorschlag_t, zoom)
     marken = []          # Liste (Spaltenindex, y); die Bahn ergibt sich aus der Hoehe y und den Bahnlinien
@@ -655,11 +774,17 @@ def main():
         marken.clear()
         modus["linien"] = False
         ansicht["off"] = 0
+        erg_info["faellig"] = None
+        erg_info["erg"] = None
+        if esp:                      # neueste Zieltor-Zeit nehmen, wenn sie zum Puffer gehoert
+            letztes = esp.status()[1]
+            if letztes and ring and letztes["t_an"] >= ring[0][0]:
+                erg_info["erg"] = letztes
         return (bild, ts, tv, zoom)
 
     while True:
         if eingefroren is None:
-            ok, fr, t = q.lies()
+            ok, fr, t = lies()
             if not ok:
                 if len(ring) > 10:          # Simulation zu Ende (oder Kamera hat aufgehoert)
                     eingefroren = einfrieren()
@@ -673,6 +798,13 @@ def main():
             ring.append((t, streifen(fr, x, args.streifen)))
             while ring and t - ring[0][0] > args.puffer:
                 ring.popleft()
+            if esp:
+                for e in esp.hole_neu():          # neue Zeit vom Zieltor: nach dem Nachlauf automatisch einfrieren
+                    if args.nachlauf > 0:
+                        erg_info["faellig"] = e["t_an"] + args.nachlauf
+                if erg_info["faellig"] is not None and t >= erg_info["faellig"] and len(ring) > 10:
+                    eingefroren = einfrieren()
+                    continue
             fps_m = (len(zeiten) - 1) / (zeiten[-1] - zeiten[0]) if len(zeiten) > 5 else 0
             # Anzeige nur etwa 25x pro Sekunde, damit sie bei hohen Bildraten (200+ fps) nicht bremst
             if t - letzte_anzeige < 0.04:
@@ -696,6 +828,13 @@ def main():
             for i_, z in enumerate(hz):
                 texte.append((z, (10, y_l + 4 + 20 * i_), 14, (235, 235, 235), False, False))
             texte.append(("%.0f Bilder/s   Linie x=%d   Puffer %d s" % (fps_m, x, args.puffer), (8, y_l - 24), 15, (0, 255, 255), False, True))
+            if esp:
+                e_ok, e_l = esp.status()
+                if e_ok:
+                    txt = "Zeitmessung verbunden" + ("   letzte Zeit %s s" % zahl(e_l["gesamt"]) if e_l else "")
+                    texte.append((txt, (8, y_l - 46), 15, (0, 210, 0), False, True))
+                else:
+                    texte.append(("Zeitmessung: KEINE Verbindung (WLAN?)", (8, y_l - 46), 15, (0, 0, 240), True, True))
             anz = schreibe(anz, texte)
             if form != "live":                     # Fenster auf die Bildgroesse bringen (Schrift bleibt scharf)
                 try:
@@ -736,7 +875,7 @@ def main():
             mb = marken_zu_bahnen(marken, grenzen, unten1)
             voll = zeichne(bild, ts, mb, tv, zoom, fps_m or (q.fps if args.sim else 30), grenzen, unten1,
                            off=ansicht["off"], vb=ANSICHT_BREITE, hinweise=FROZEN_HINWEISE,
-                           linienmodus=modus["linien"])
+                           linienmodus=modus["linien"], erg=erg_info["erg"], tor_bahn=args.tor_bahn)
             if form != voll.shape[:2]:
                 try:
                     cv2.resizeWindow("Zielfoto", voll.shape[1], voll.shape[0])
@@ -756,6 +895,8 @@ def main():
                 form = None
                 ring.clear()
                 zeiten.clear()
+                erg_info["erg"] = None
+                erg_info["faellig"] = None
             elif c == "v":
                 marken[:] = [(idx_, sum(band_von_bahn(b_, grenzen, bild.shape[0], unten1)) // 2)
                              for idx_, b_ in auto_marken(bild, ts, grenzen, unten1)]
@@ -786,10 +927,15 @@ def main():
                 while os.path.exists("zielfoto_%s_%03d.png" % (tag, nr)):
                     nr += 1
                 name = "zielfoto_%s_%03d.png" % (tag, nr)
-                cv2.imwrite(name, zeichne(bild, ts, mb, tv, zoom, fps_m or 30, grenzen, unten1))
+                cv2.imwrite(name, zeichne(bild, ts, mb, tv, zoom, fps_m or 30, grenzen, unten1,
+                                          erg=erg_info["erg"], tor_bahn=args.tor_bahn))
                 print("gespeichert:", name)
+                sz = siegerzeiten(mb, ts, args.tor_bahn, erg_info["erg"])
                 for platz, bahn, t_, dt in ergebnisse(mb, ts):
-                    print("  %d. Bahn %d  %s" % (platz, bahn, "Erster" if platz == 1 else "+" + zahl(dt) + " s"))
+                    if sz is not None:
+                        print("  %d. Bahn %d  %s s" % (platz, bahn, zahl(sz[bahn])))
+                    else:
+                        print("  %d. Bahn %d  %s" % (platz, bahn, "Erster" if platz == 1 else "+" + zahl(dt) + " s"))
     q.ende()
     cv2.destroyAllWindows()
 
